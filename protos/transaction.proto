@@ -37,6 +37,9 @@ message Transaction {
   // False (including absence on transactions written by older clients) leaves
   // the current dataset capability unchanged; true sets the paired required
   // reader and writer feature bits in the committed manifest.
+  // Atomically enables the paired, sticky mixed data-file-version reader and
+  // writer capability bits. Writers set this when an operation first commits
+  // an exact V2 file version that differs from the manifest fallback.
   bool activate_mixed_file_versions = 5;
 
   // Add new rows to the dataset.
