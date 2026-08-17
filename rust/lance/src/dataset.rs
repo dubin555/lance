@@ -756,6 +756,8 @@ impl Dataset {
             return Err(Error::not_supported_source(message.into()));
         }
 
+        versions::check_manifest_storage_version(&mut manifest)?;
+
         // If indices were also in the last block, we can take the opportunity to
         // decode them now and cache them.
         if let Some(index_offset) = manifest.index_section
