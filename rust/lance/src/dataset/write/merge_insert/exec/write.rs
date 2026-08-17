@@ -955,7 +955,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             // Keep a copy so failures after the write can clean up routed files.
             let cleanup_bases = target_bases_info.clone();
             let (mut new_fragments, _) = write_fragments_internal(
-                dataset.manifest.data_storage_format.lance_file_format(),
+                params.write_version(&dataset),
                 Some(&dataset),
                 dataset.object_store.clone(),
                 &dataset.base,
@@ -1060,7 +1060,10 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             };
 
             // Step 5: Create and store the transaction
-            let transaction = Transaction::new(dataset.manifest.version, operation, None);
+            let mut transaction = Transaction::new(dataset.manifest.version, operation, None);
+            if params.activates_mixed_file_versions(&dataset) {
+                transaction.activate_mixed_file_versions = true;
+            }
 
             // Step 6: Store transaction, merge stats, and affected rows for later retrieval
             {
