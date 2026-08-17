@@ -9,6 +9,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::{
+    feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS,
     format::{DataStorageFormat, is_detached_version},
     io::commit::{CommitConfig, CommitHandler, ManifestNamingScheme},
 };
@@ -54,6 +55,7 @@ pub struct CommitBuilder<'a> {
     timeout: Option<Duration>,
     /// When `Some`, this commit is the second step of `migrate_to_stable_row_ids`.
     migration_next_row_id: Option<u64>,
+    activate_mixed_file_versions: bool,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -78,6 +80,7 @@ impl<'a> CommitBuilder<'a> {
             transaction_properties: None,
             timeout: Some(DEFAULT_COMMIT_TIMEOUT),
             migration_next_row_id: None,
+            activate_mixed_file_versions: false,
         }
     }
 
@@ -98,8 +101,10 @@ impl<'a> CommitBuilder<'a> {
     /// This is only needed when creating a new empty table. If any data files are
     /// passed, the storage format will be inferred from the data files.
     ///
-    /// All data files must use the same storage format as the existing dataset.
-    /// If a different format is passed, an error will be returned.
+    /// For an existing dataset, a format different from its manifest fallback
+    /// requires mixed data-file-version capability. Use
+    /// [`Self::activate_mixed_file_versions`] for prewritten fragments that
+    /// introduce the first non-fallback V2 file.
     pub fn with_storage_format(mut self, storage_format: LanceFileVersion) -> Self {
         self.storage_format = Some(storage_format.resolve());
 
@@ -108,6 +113,16 @@ impl<'a> CommitBuilder<'a> {
 
     pub(crate) fn with_exact_storage_format(mut self, storage_format: ConcreteFileVersion) -> Self {
         self.storage_format = Some(storage_format);
+        self
+    }
+
+    /// Activate mixed exact V2 data file versions for this commit.
+    ///
+    /// This is required when committing prewritten fragments whose exact V2
+    /// version differs from the existing dataset's manifest fallback. The
+    /// activation is sticky and cannot be removed by later commits.
+    pub fn activate_mixed_file_versions(mut self) -> Self {
+        self.activate_mixed_file_versions = true;
         self
     }
 
@@ -292,7 +307,8 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
-    async fn execute_inner(self, transaction: Transaction) -> Result<Dataset> {
+    async fn execute_inner(self, mut transaction: Transaction) -> Result<Dataset> {
+        transaction.activate_mixed_file_versions |= self.activate_mixed_file_versions;
         let session = self
             .session
             .or_else(|| self.dest.dataset().map(|ds| ds.session.clone()))
@@ -414,11 +430,16 @@ impl<'a> CommitBuilder<'a> {
             && let Some(storage_format) = self.storage_format
         {
             let passed_storage_format = DataStorageFormat::new(storage_format);
+            let mixed_enabled = ds.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS
+                != 0
+                && ds.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0;
             if ds.manifest.data_storage_format != passed_storage_format
                 && !matches!(transaction.operation, Operation::Overwrite { .. })
+                && !mixed_enabled
+                && !transaction.activate_mixed_file_versions
             {
                 return Err(Error::invalid_input_source(format!(
-                    "Storage format mismatch. Existing dataset uses {:?}, but new data uses {:?}",
+                    "Storage format mismatch. Existing dataset fallback is {:?}, but new data uses {:?}; activate mixed data-file versions for prewritten fragments",
                     ds.manifest.data_storage_format,
                     passed_storage_format
                 ).into()));
