@@ -39,12 +39,20 @@ pub const FLAG_UNSTABLE_DATA_OVERLAY_FILES: u64 = 64;
 /// invalidating the catch-up position recorded for that index, leaving a stale
 /// position behind. Both must refuse the table.
 pub const FLAG_MEM_WAL_INDEX_CATCHUP: u64 = 128;
+/// A dataset may reference recognized V2 data files with different exact
+/// versions. Readers and writers must both understand the per-file version
+/// contract before either can safely access the dataset.
+pub const FLAG_MIXED_DATA_FILE_VERSIONS: u64 = 256;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 256;
+pub const FLAG_UNKNOWN: u64 = 512;
 
 // This build only understands flags below the unknown boundary, so a bit
 // allocated at or above it would be refused by the very readers meant to use it.
 const _: () = assert!(FLAG_MEM_WAL_INDEX_CATCHUP < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_MIXED_DATA_FILE_VERSIONS < FLAG_UNKNOWN);
+
+pub(crate) const STICKY_PAIRED_FLAGS: u64 =
+    FLAG_MEM_WAL_INDEX_CATCHUP | FLAG_MIXED_DATA_FILE_VERSIONS;
 
 /// Environment variable that opts a release build into reading and writing data
 /// overlay files before the feature is generally released.
@@ -63,18 +71,7 @@ pub fn apply_feature_flags(
     // would clear it immediately before the write, so an activated table would
     // report success and stay legacy.
     //
-    // Only a consistent state carries: one bit set is neither mode, and
-    // `inherit_mem_wal_index_catchup` refuses it at the boundary where a
-    // manifest is derived from another. Reaching here half-set means the
-    // manifest was already written that way, so leave it for the reader check
-    // rather than silently completing it.
-    let mem_wal_index_catchup = if manifest.reader_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0
-        && manifest.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0
-    {
-        FLAG_MEM_WAL_INDEX_CATCHUP
-    } else {
-        0
-    };
+    let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
 
     // Reset flags
     manifest.reader_feature_flags = 0;
@@ -134,38 +131,27 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_DISABLE_TRANSACTION_FILE;
     }
 
-    manifest.reader_feature_flags |= mem_wal_index_catchup;
-    manifest.writer_feature_flags |= mem_wal_index_catchup;
+    manifest.reader_feature_flags |= sticky_paired_flags;
+    manifest.writer_feature_flags |= sticky_paired_flags;
 
     Ok(())
 }
 
-/// Carry [`FLAG_MEM_WAL_INDEX_CATCHUP`] from the manifest a new one is derived
+/// Carry sticky paired capabilities from the manifest a new one is derived
 /// from.
 ///
-/// [`apply_feature_flags`] carries this bit across its own reset, but it only
-/// ever sees one manifest. It cannot help where a *new* manifest is derived from
-/// an existing one -- `Manifest::new_from_previous` and `shallow_clone` both
-/// zero the feature words -- because the destination starts with nothing to
-/// carry. That transition is this function's job.
+/// [`apply_feature_flags`] carries these bits across its own reset, but it only
+/// ever sees one manifest. Constructors preserve these flags, and this helper
+/// also validates that the source is not half-set before a derived manifest is
+/// committed.
 ///
 /// A half-set state is refused rather than normalized: one bit set means a
 /// legacy reader or a legacy writer is still permitted, which is neither mode.
-pub fn inherit_mem_wal_index_catchup(destination: &mut Manifest, source: &Manifest) -> Result<()> {
-    let reader = source.reader_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0;
-    let writer = source.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0;
-    match (reader, writer) {
-        (false, false) => Ok(()),
-        (true, true) => {
-            destination.reader_feature_flags |= FLAG_MEM_WAL_INDEX_CATCHUP;
-            destination.writer_feature_flags |= FLAG_MEM_WAL_INDEX_CATCHUP;
-            Ok(())
-        }
-        _ => Err(Error::invalid_input(
-            "Manifest has only one of the MemWAL index-catchup reader and writer \
-             feature bits set, so its catch-up semantics are undefined",
-        )),
-    }
+pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifest) -> Result<()> {
+    let sticky_flags = validated_sticky_paired_flags(source)?;
+    destination.reader_feature_flags |= sticky_flags;
+    destination.writer_feature_flags |= sticky_flags;
+    Ok(())
 }
 
 /// Whether this build understands data overlay files: always in debug builds,
@@ -208,26 +194,56 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
     writer_flags & !supported_flags() == 0
 }
 
+/// Refuse writes to manifests whose required writer features this build does
+/// not support or whose paired capabilities are inconsistent.
+pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
+    validate_paired_feature_flags(manifest)?;
+    if !can_write_dataset(manifest.writer_feature_flags) {
+        return Err(Error::not_supported_source(
+            format!(
+                "This dataset cannot be written by this version of Lance. Please upgrade \
+                 Lance to write this dataset. Flags: {}",
+                manifest.writer_feature_flags
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
     writer_flags & FLAG_USE_V2_FORMAT_DEPRECATED != 0
 }
 
-/// Refuse a manifest whose MemWAL index-catchup bits disagree.
+/// Refuse a manifest whose paired reader and writer capability bits disagree.
 ///
 /// One word set and the other not is neither mode: it would let a legacy reader
 /// or a legacy writer through on a table where the other half is enforcing. The
 /// commit path refuses to *produce* this, so seeing it on read means the
 /// manifest was written by something that did not.
-pub fn validate_mem_wal_index_catchup_flags(manifest: &Manifest) -> Result<()> {
-    let reader = manifest.reader_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0;
-    let writer = manifest.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP != 0;
-    if reader != writer {
-        return Err(Error::invalid_input(
-            "Manifest has only one of the MemWAL index-catchup reader and writer \
-             feature bits set, so its catch-up semantics are undefined",
-        ));
+pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
+    for (flag, name) in [
+        (FLAG_MEM_WAL_INDEX_CATCHUP, "MemWAL index-catchup"),
+        (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
+    ] {
+        let reader = manifest.reader_feature_flags & flag != 0;
+        let writer = manifest.writer_feature_flags & flag != 0;
+        if reader != writer {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                format!(
+                    "Manifest has only one of the {name} reader and writer feature bits set, \
+                 so its semantics are undefined"
+                ),
+            ));
+        }
     }
     Ok(())
+}
+
+fn validated_sticky_paired_flags(manifest: &Manifest) -> Result<u64> {
+    validate_paired_feature_flags(manifest)?;
+    Ok(manifest.reader_feature_flags & STICKY_PAIRED_FLAGS)
 }
 
 #[cfg(test)]
@@ -395,14 +411,14 @@ mod tests {
     /// it, or a later transaction would silently downgrade the table to legacy
     /// semantics and a reader would treat missing coverage as complete.
     #[test]
-    fn inheriting_carries_the_mem_wal_bit_from_the_source() {
+    fn inheriting_carries_sticky_paired_bits_from_the_source() {
         let mut source = empty_manifest();
-        source.reader_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP;
-        source.writer_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP;
-        // What `Manifest::new_from_previous` hands us: both words zeroed.
+        source.reader_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP | FLAG_MIXED_DATA_FILE_VERSIONS;
+        source.writer_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP | FLAG_MIXED_DATA_FILE_VERSIONS;
+        // A fresh destination models any derived manifest before inheritance.
         let mut destination = empty_manifest();
 
-        inherit_mem_wal_index_catchup(&mut destination, &source).unwrap();
+        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
 
         assert_ne!(
             destination.reader_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP,
@@ -412,6 +428,14 @@ mod tests {
             destination.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP,
             0
         );
+        assert_ne!(
+            destination.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            0
+        );
+        assert_ne!(
+            destination.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            0
+        );
     }
 
     #[test]
@@ -419,26 +443,28 @@ mod tests {
         for (reader, writer) in [
             (FLAG_MEM_WAL_INDEX_CATCHUP, 0),
             (0, FLAG_MEM_WAL_INDEX_CATCHUP),
+            (FLAG_MIXED_DATA_FILE_VERSIONS, 0),
+            (0, FLAG_MIXED_DATA_FILE_VERSIONS),
         ] {
             let mut source = empty_manifest();
             source.reader_feature_flags = reader;
             source.writer_feature_flags = writer;
             let mut destination = empty_manifest();
 
-            let err = inherit_mem_wal_index_catchup(&mut destination, &source).unwrap_err();
+            let err = inherit_sticky_feature_flags(&mut destination, &source).unwrap_err();
 
             assert!(err.to_string().contains("only one of"), "{err}");
         }
     }
 
     #[test]
-    fn apply_feature_flags_carries_the_mem_wal_bit_across_its_reset() {
+    fn apply_feature_flags_carries_sticky_paired_bits_across_its_reset() {
         // It runs twice per commit -- `build_manifest` and `write_manifest_file`
         // -- so dropping the bit here would clear it immediately before the
         // write, and an activated table would report success and stay legacy.
         let mut manifest = empty_manifest();
-        manifest.reader_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP;
-        manifest.writer_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP;
+        manifest.reader_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP | FLAG_MIXED_DATA_FILE_VERSIONS;
+        manifest.writer_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP | FLAG_MIXED_DATA_FILE_VERSIONS;
 
         apply_feature_flags(&mut manifest, false, false).unwrap();
 
@@ -448,26 +474,57 @@ mod tests {
         );
         assert_ne!(
             manifest.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP,
+            0
+        );
+        assert_ne!(
+            manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            0
+        );
+        assert_ne!(
+            manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
             0
         );
     }
 
     #[test]
-    fn apply_feature_flags_drops_a_half_set_mem_wal_bit() {
-        // Neither mode, so leave it for the reader check rather than completing it.
+    fn apply_feature_flags_rejects_half_set_sticky_bits() {
         let mut manifest = empty_manifest();
         manifest.reader_feature_flags = FLAG_MEM_WAL_INDEX_CATCHUP;
+        manifest.writer_feature_flags = FLAG_MIXED_DATA_FILE_VERSIONS;
 
-        apply_feature_flags(&mut manifest, false, false).unwrap();
+        let err = apply_feature_flags(&mut manifest, false, false).unwrap_err();
 
-        assert_eq!(
-            manifest.reader_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP,
-            0
-        );
-        assert_eq!(
-            manifest.writer_feature_flags & FLAG_MEM_WAL_INDEX_CATCHUP,
-            0
-        );
+        assert!(matches!(err, Error::CorruptFile { .. }));
+        assert!(err.to_string().contains("only one of"), "{err}");
+    }
+
+    #[test]
+    fn paired_validation_rejects_half_set_mixed_version_capability() {
+        for (reader, writer) in [
+            (FLAG_MIXED_DATA_FILE_VERSIONS, 0),
+            (0, FLAG_MIXED_DATA_FILE_VERSIONS),
+        ] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = reader;
+            manifest.writer_feature_flags = writer;
+
+            let err = validate_paired_feature_flags(&manifest).unwrap_err();
+
+            assert!(err.to_string().contains("mixed data-file-version"), "{err}");
+        }
+    }
+
+    #[test]
+    fn writer_gate_accepts_mixed_capability_and_rejects_unknown_flags() {
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_MIXED_DATA_FILE_VERSIONS;
+        manifest.writer_feature_flags = FLAG_MIXED_DATA_FILE_VERSIONS;
+        ensure_can_write_manifest(&manifest).unwrap();
+
+        manifest.writer_feature_flags |= FLAG_UNKNOWN;
+        let err = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("cannot be written"), "{err}");
     }
 
     fn empty_manifest() -> Manifest {
@@ -489,9 +546,11 @@ mod tests {
     /// A build that does not know the bit must refuse the table rather than
     /// continue with legacy semantics.
     #[test]
-    fn the_mem_wal_bit_is_below_the_unknown_boundary() {
+    fn paired_capability_bits_are_below_the_unknown_boundary() {
         assert!(can_read_dataset(FLAG_MEM_WAL_INDEX_CATCHUP));
         assert!(can_write_dataset(FLAG_MEM_WAL_INDEX_CATCHUP));
+        assert!(can_read_dataset(FLAG_MIXED_DATA_FILE_VERSIONS));
+        assert!(can_write_dataset(FLAG_MIXED_DATA_FILE_VERSIONS));
         // The next bit up is still unknown, so allocating this one did not
         // silently widen what this build claims to understand.
         assert!(!can_read_dataset(FLAG_UNKNOWN));

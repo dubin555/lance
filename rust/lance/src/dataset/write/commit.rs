@@ -580,6 +580,9 @@ impl<'a> CommitBuilder<'a> {
             read_version,
             tag: None,
             transaction_properties: None,
+            activate_mixed_file_versions: transactions
+                .iter()
+                .any(|transaction| transaction.activate_mixed_file_versions),
         };
         let dataset = self.execute(merged.clone()).await?;
         Ok(BatchCommitResult { dataset, merged })
@@ -649,6 +652,7 @@ mod tests {
             read_version,
             tag: None,
             transaction_properties: None,
+            activate_mixed_file_versions: false,
         }
     }
 
@@ -1121,6 +1125,7 @@ mod tests {
             read_version: 1,
             tag: None,
             transaction_properties: None,
+            activate_mixed_file_versions: false,
         };
         let res = CommitBuilder::new(dataset.clone())
             .execute_batch(vec![update_transaction])

@@ -2354,7 +2354,8 @@ mod tests {
             inserted_rows_filter: None,
             updated_fragment_offsets: None,
         };
-        let transaction = Transaction::new_from_version(1, operation);
+        let mut transaction = Transaction::new_from_version(1, operation);
+        transaction.activate_mixed_file_versions = true;
         let other_operations = [
             Operation::Update {
                 updated_fragments: vec![Fragment::new(1)],
@@ -2407,6 +2408,7 @@ mod tests {
         };
         let rebased_transaction = rebase.finish(&dataset).await.unwrap();
         assert_eq!(rebased_transaction, expected_transaction);
+        assert!(rebased_transaction.activate_mixed_file_versions);
         // We didn't need to do any IO, so the stats should be 0.
         let io_stats = dataset.object_store.as_ref().io_stats_incremental();
         assert_io_eq!(io_stats, read_iops, 0);

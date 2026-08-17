@@ -33,6 +33,12 @@ message Transaction {
   // __lance_commit_message is a reserved key
   map<string, string> transaction_properties = 4;
 
+  // Requests the one-way activation of mixed exact V2 data file versions.
+  // False (including absence on transactions written by older clients) leaves
+  // the current dataset capability unchanged; true sets the paired required
+  // reader and writer feature bits in the committed manifest.
+  bool activate_mixed_file_versions = 5;
+
   // Add new rows to the dataset.
   message Append {
     // The new fragments to append.

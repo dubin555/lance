@@ -125,6 +125,10 @@ message Manifest {
   //   MemWAL SSTables still hold. Writers must refuse it too: one that does not
   //   maintain index_catchup can change an index without withdrawing the
   //   position recorded for it. Setting it is one-way.
+  // * 1 << 8: the dataset may reference recognized V2 data files with different
+  //   exact versions. Readers and writers must use each DataFile's version
+  //   instead of treating data_format.version as a snapshot-wide identity.
+  //   This bit is paired in the reader and writer feature words and is one-way.
   uint64 reader_feature_flags = 9;
 
   // Feature flags for writers.

@@ -824,6 +824,7 @@ impl FromPyObject<'_, '_> for PyLance<Transaction> {
             operation,
             tag: None,
             transaction_properties,
+            activate_mixed_file_versions: false,
         }))
     }
 }

@@ -32,8 +32,8 @@ use lance_index::mem_wal::{CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX
 use lance_index::{frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    FLAG_MEM_WAL_INDEX_CATCHUP, FLAG_STABLE_ROW_IDS, apply_feature_flags,
-    inherit_mem_wal_index_catchup, validate_mem_wal_index_catchup_flags,
+    FLAG_MEM_WAL_INDEX_CATCHUP, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_STABLE_ROW_IDS,
+    apply_feature_flags, inherit_sticky_feature_flags, validate_paired_feature_flags,
 };
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::rowids::read_row_ids;
@@ -263,6 +263,9 @@ pub struct Transaction {
     pub operation: Operation,
     pub tag: Option<String>,
     pub transaction_properties: Option<Arc<HashMap<String, String>>>,
+    /// Requests the one-way activation of the dataset capability for mixed
+    /// exact V2 data file versions.
+    pub activate_mixed_file_versions: bool,
 }
 
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
@@ -1760,6 +1763,7 @@ pub struct TransactionBuilder {
     operation: Operation,
     tag: Option<String>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+    activate_mixed_file_versions: bool,
 }
 
 impl TransactionBuilder {
@@ -1770,6 +1774,7 @@ impl TransactionBuilder {
             operation,
             tag: None,
             transaction_properties: None,
+            activate_mixed_file_versions: false,
         }
     }
 
@@ -1791,6 +1796,12 @@ impl TransactionBuilder {
         self
     }
 
+    /// Request one-way activation of mixed exact V2 data file versions.
+    pub fn activate_mixed_file_versions(mut self) -> Self {
+        self.activate_mixed_file_versions = true;
+        self
+    }
+
     pub fn build(self) -> Transaction {
         let uuid = self
             .uuid
@@ -1801,11 +1812,21 @@ impl TransactionBuilder {
             operation: self.operation,
             tag: self.tag,
             transaction_properties: self.transaction_properties,
+            activate_mixed_file_versions: self.activate_mixed_file_versions,
         }
     }
 }
 
 impl Transaction {
+    /// Apply transaction-scoped, one-way dataset capability activations after
+    /// the operation has produced its candidate manifest.
+    pub(crate) fn apply_manifest_capabilities(&self, manifest: &mut Manifest) {
+        if self.activate_mixed_file_versions {
+            manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+            manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+        }
+    }
+
     pub fn new_from_version(read_version: u64, operation: Operation) -> Self {
         TransactionBuilder::new(read_version, operation).build()
     }
@@ -1871,7 +1892,7 @@ impl Transaction {
         // Read below the reader validation boundary, so nothing else refuses a
         // half-set manifest here: the flag reset would quietly drop the lone bit
         // and republish an undefined state as legacy.
-        validate_mem_wal_index_catchup_flags(&manifest)?;
+        validate_paired_feature_flags(&manifest)?;
         manifest.set_timestamp(timestamp_to_nanos(config.timestamp));
         manifest.transaction_file = Some(tx_path.to_string());
         let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
@@ -1896,7 +1917,7 @@ impl Transaction {
                  compaction progress were never validated by this protocol"
             )));
         }
-        inherit_mem_wal_index_catchup(&mut manifest, current_manifest)?;
+        inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         Ok((manifest, indices))
     }
 
@@ -3133,15 +3154,13 @@ impl Transaction {
                 config.disable_transaction_file,
             )?;
         }
-        // Carried from the manifest this one is derived from. `new_from_previous`
-        // zeroes both feature words, so `apply_feature_flags` cannot see the
-        // previous state and every ordinary commit would otherwise drop the bit.
+        // Validate and carry sticky capabilities from the manifest this one is
+        // derived from. Constructors preserve them, and this also covers other
+        // manifest construction paths consistently.
         if let Some(current_manifest) = current_manifest {
-            inherit_mem_wal_index_catchup(&mut manifest, current_manifest)?;
+            inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         }
 
-        // Set after apply_feature_flags, which resets both flag words: activation
-        // is the one place the bit is turned on, and it must survive that reset.
         if let Operation::UpdateMemWalState {
             require_index_catchup: true,
             ..
@@ -4330,6 +4349,7 @@ impl TryFrom<pb::Transaction> for Transaction {
             } else {
                 Some(Arc::new(message.transaction_properties))
             },
+            activate_mixed_file_versions: message.activate_mixed_file_versions,
         })
     }
 }
@@ -4634,6 +4654,7 @@ impl From<&Transaction> for pb::Transaction {
             operation: Some(operation),
             tag: value.tag.clone().unwrap_or("".to_string()),
             transaction_properties,
+            activate_mixed_file_versions: value.activate_mixed_file_versions,
         }
     }
 }
@@ -5122,6 +5143,75 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_0),
             HashMap::new(),
         )
+    }
+
+    fn metadata_transaction() -> Operation {
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_file_version_activation_roundtrips() {
+        let transaction = TransactionBuilder::new(1, metadata_transaction())
+            .activate_mixed_file_versions()
+            .build();
+
+        let encoded = pb::Transaction::from(&transaction);
+        assert!(encoded.activate_mixed_file_versions);
+        let decoded = Transaction::try_from(encoded).unwrap();
+        assert!(decoded.activate_mixed_file_versions);
+
+        let legacy = Transaction::try_from(pb::Transaction {
+            read_version: 1,
+            operation: Some(pb::transaction::Operation::UpdateConfig(
+                pb::transaction::UpdateConfig::default(),
+            )),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!legacy.activate_mixed_file_versions);
+    }
+
+    #[test]
+    fn mixed_file_version_activation_is_sticky() {
+        let current = sample_manifest();
+        let activating = TransactionBuilder::new(current.version, metadata_transaction())
+            .activate_mixed_file_versions()
+            .build();
+        let (mut activated, _) = activating
+            .build_manifest(
+                Some(&current),
+                vec![],
+                "txn",
+                &ManifestWriteConfig::default(),
+            )
+            .unwrap();
+        activating.apply_manifest_capabilities(&mut activated);
+
+        assert_ne!(
+            activated.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            0
+        );
+        assert_ne!(
+            activated.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            0
+        );
+
+        let ordinary = Transaction::new_from_version(activated.version, metadata_transaction());
+        let (next, _) = ordinary
+            .build_manifest(
+                Some(&activated),
+                vec![],
+                "txn",
+                &ManifestWriteConfig::default(),
+            )
+            .unwrap();
+        assert_ne!(next.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS, 0);
+        assert_ne!(next.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS, 0);
     }
 
     fn sample_index_metadata(name: &str) -> IndexMetadata {
@@ -6967,6 +7057,7 @@ mod tests {
             uuid: "test".to_string(),
             tag: String::new(),
             transaction_properties: HashMap::new(),
+            activate_mixed_file_versions: false,
             operation: Some(pb::transaction::Operation::Update(
                 pb::transaction::Update {
                     removed_fragment_ids: vec![],
@@ -7016,6 +7107,7 @@ mod tests {
             uuid: "test".to_string(),
             tag: String::new(),
             transaction_properties: HashMap::new(),
+            activate_mixed_file_versions: false,
             operation: Some(pb::transaction::Operation::Update(
                 pb::transaction::Update {
                     removed_fragment_ids: vec![],

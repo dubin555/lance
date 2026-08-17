@@ -898,3 +898,75 @@ async fn test_spilled_restore_and_deep_clone_read_own_transaction() {
     assert_ne!(cloned.manifest.transaction_file, source_tx_file);
     assert_eq!(cloned.read_transaction().await.unwrap().unwrap(), clone_tx);
 }
+
+#[tokio::test]
+async fn clone_and_restore_keep_mixed_file_version_capability() {
+    use crate::dataset::transaction::TransactionBuilder;
+    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+
+    let (schema, batch) = spill_test_batch();
+    let uri = TempStrDir::default();
+    let dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+        .await
+        .unwrap();
+
+    let activation = TransactionBuilder::new(
+        dataset.version().version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+    )
+    .activate_mixed_file_versions()
+    .build();
+    let activated = CommitBuilder::new(Arc::new(dataset))
+        .execute(activation)
+        .await
+        .unwrap();
+
+    let activated_version = activated.version().version;
+    let clone_uri = TempStrDir::default();
+    let cloned = CommitBuilder::new(&clone_uri)
+        .execute(
+            TransactionBuilder::new(
+                0,
+                Operation::Clone {
+                    is_shallow: true,
+                    ref_name: None,
+                    ref_version: activated_version,
+                    ref_path: activated.uri().to_string(),
+                    branch_name: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        cloned.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+        0
+    );
+
+    let restored = CommitBuilder::new(Arc::new(activated))
+        .execute(
+            TransactionBuilder::new(activated_version, Operation::Restore { version: 1 }).build(),
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(
+        restored.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+        0
+    );
+    assert_ne!(
+        restored.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+        0
+    );
+    let historical = restored.checkout_version(1).await.unwrap();
+    assert_eq!(
+        historical.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+        0
+    );
+}
